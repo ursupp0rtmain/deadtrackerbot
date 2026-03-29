@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DotNetEnv;
 using Nethereum.Web3;
+using Npgsql;
 using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
 
@@ -24,15 +27,25 @@ foreach (var candidate in envCandidates)
 const string DEAD_CONTRACT = "0xf0197f10eA542A67914eCC0eC5304Dc9df1fAf6F";
 const string MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
 const int IDLE_PERIOD = 7_776_000; // 90 days in seconds
+const int DEFAULT_CUSTOM_REMINDER_DAYS = 3;
+const int MIN_CUSTOM_REMINDER_DAYS = 1;
+const int MAX_CUSTOM_REMINDER_DAYS = 60;
+var FIXED_REMINDER_DAYS = new[] { 14, 7, 1 };
+var ALERT_CHECK_INTERVAL = TimeSpan.FromMinutes(5);
 
 var rpcUrl = Environment.GetEnvironmentVariable("BASE_RPC_URL") ?? "https://mainnet.base.org";
 var botToken = Environment.GetEnvironmentVariable("TELEGRAM_BOT_TOKEN") ?? "";
 var dataDir = Environment.GetEnvironmentVariable("DATA_DIR") ?? AppContext.BaseDirectory;
 var dataFile = Path.Combine(dataDir, "userdata.json");
+var databaseUrl = Environment.GetEnvironmentVariable("DATABASE_URL") ?? "";
+var postgresConnectionString = BuildPostgresConnectionString(databaseUrl);
+var usePostgres = !string.IsNullOrWhiteSpace(postgresConnectionString);
+var encryptionKey = GetEncryptionKey();
+var persistenceLock = new object();
 
 if (string.IsNullOrEmpty(botToken))
 {
-    Console.WriteLine("TELEGRAM_BOT_TOKEN nicht gesetzt!");
+    Console.WriteLine("TELEGRAM_BOT_TOKEN is not set.");
     return;
 }
 
@@ -40,33 +53,370 @@ var web3 = new Web3(rpcUrl);
 var botClient = new TelegramBotClient(botToken);
 var cts = new CancellationTokenSource();
 
-// --- User Data (ChatId -> List of wallet addresses) ---
-var userData = new ConcurrentDictionary<long, HashSet<string>>(LoadUserData());
-
-Dictionary<long, HashSet<string>> LoadUserData()
+if (usePostgres)
 {
     try
     {
+        EnsurePostgresSchema();
+        Console.WriteLine("Storage backend: PostgreSQL");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"PostgreSQL unavailable ({ex.Message}). Falling back to file storage.");
+        usePostgres = false;
+    }
+}
+
+if (!usePostgres)
+    Console.WriteLine("Storage backend: file (userdata.json)");
+
+// --- User Data ---
+var userData = new ConcurrentDictionary<long, UserState>(LoadUserData());
+
+Dictionary<long, UserState> LoadUserData()
+{
+    try
+    {
+        if (usePostgres)
+        {
+            return LoadUserDataFromPostgres();
+        }
+
         if (File.Exists(dataFile))
         {
             var json = File.ReadAllText(dataFile);
-            var raw = JsonSerializer.Deserialize<Dictionary<long, List<string>>>(json);
-            if (raw != null)
-                return raw.ToDictionary(kv => kv.Key, kv => new HashSet<string>(kv.Value, StringComparer.OrdinalIgnoreCase));
+            return ParseUserDataJson(json);
         }
     }
-    catch (Exception ex) { Console.WriteLine($"Fehler beim Laden der Userdaten: {ex.Message}"); }
+    catch (Exception ex) { Console.WriteLine($"Error loading user data: {ex.Message}"); }
     return new();
 }
 
 void SaveUserData()
 {
+    lock (persistenceLock)
+    {
+        try
+        {
+            var toSave = userData.ToDictionary(
+                kv => kv.Key,
+                kv =>
+                {
+                    lock (kv.Value.SyncRoot)
+                    {
+                        return new PersistedUserState
+                        {
+                            ChatId = EncryptChatId(kv.Key),
+                            Wallets = kv.Value.Wallets.Select(EncryptAddress).ToList(),
+                            ReminderDays = kv.Value.ReminderDays,
+                            SentAlerts = kv.Value.SentAlerts.ToList()
+                        };
+                    }
+                });
+
+            if (usePostgres)
+            {
+                SaveUserDataToPostgres(toSave);
+                return;
+            }
+
+            var secureFileModel = toSave.Select(kv => new PersistedUserRecord
+            {
+                UserKey = GetUserStorageKey(kv.Key),
+                Data = kv.Value
+            }).ToList();
+
+            File.WriteAllText(dataFile, JsonSerializer.Serialize(secureFileModel, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch (Exception ex) { Console.WriteLine($"Error saving user data: {ex.Message}"); }
+    }
+}
+
+Dictionary<long, UserState> ParseUserDataJson(string json)
+{
+    var secureList = JsonSerializer.Deserialize<List<PersistedUserRecord>>(json);
+    if (secureList != null && secureList.Count > 0)
+    {
+        var secureResult = new Dictionary<long, UserState>();
+        foreach (var record in secureList)
+        {
+            if (record.Data == null || string.IsNullOrWhiteSpace(record.Data.ChatId))
+                continue;
+
+            try
+            {
+                var chatId = DecryptChatId(record.Data.ChatId);
+                secureResult[chatId] = ToUserState(record.Data);
+            }
+            catch
+            {
+                // Ignore invalid rows and continue loading valid entries.
+            }
+        }
+
+        if (secureResult.Count > 0)
+            return secureResult;
+    }
+
+    var byModel = JsonSerializer.Deserialize<Dictionary<long, PersistedUserState>>(json);
+    if (byModel != null && byModel.Count > 0)
+    {
+        var result = new Dictionary<long, UserState>();
+        foreach (var (fallbackChatId, persisted) in byModel)
+        {
+            var chatId = fallbackChatId;
+            if (!string.IsNullOrWhiteSpace(persisted.ChatId))
+            {
+                try { chatId = DecryptChatId(persisted.ChatId); }
+                catch { }
+            }
+
+            result[chatId] = ToUserState(persisted);
+        }
+
+        return result;
+    }
+
+    var oldModel = JsonSerializer.Deserialize<Dictionary<long, List<string>>>(json);
+    if (oldModel != null)
+    {
+        return oldModel.ToDictionary(
+            kv => kv.Key,
+            kv => new UserState
+            {
+                Wallets = new HashSet<string>(kv.Value.Select(v => v.ToLowerInvariant()), StringComparer.OrdinalIgnoreCase),
+                ReminderDays = DEFAULT_CUSTOM_REMINDER_DAYS,
+                SentAlerts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            });
+    }
+
+    return new();
+}
+
+UserState ToUserState(PersistedUserState persisted)
+{
+    var state = new UserState
+    {
+        ReminderDays = persisted.ReminderDays <= 0 ? DEFAULT_CUSTOM_REMINDER_DAYS : persisted.ReminderDays,
+        SentAlerts = new HashSet<string>(persisted.SentAlerts ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase)
+    };
+
+    foreach (var stored in persisted.Wallets ?? Enumerable.Empty<string>())
+    {
+        try
+        {
+            var decrypted = DecryptAddress(stored);
+            if (IsValidAddress(decrypted))
+                state.Wallets.Add(decrypted.ToLowerInvariant());
+        }
+        catch
+        {
+            if (IsValidAddress(stored))
+                state.Wallets.Add(stored.ToLowerInvariant());
+        }
+    }
+
+    return state;
+}
+
+string BuildPostgresConnectionString(string url)
+{
+    if (string.IsNullOrWhiteSpace(url)) return "";
+
     try
     {
-        var toSave = userData.ToDictionary(kv => kv.Key, kv => kv.Value.ToList());
-        File.WriteAllText(dataFile, JsonSerializer.Serialize(toSave, new JsonSerializerOptions { WriteIndented = true }));
+        var uri = new Uri(url);
+        var userInfo = uri.UserInfo.Split(':', 2);
+        if (userInfo.Length != 2)
+            return "";
+
+        var dbName = uri.AbsolutePath.Trim('/');
+        if (string.IsNullOrWhiteSpace(dbName))
+            dbName = "postgres";
+
+        var builder = new NpgsqlConnectionStringBuilder
+        {
+            Host = uri.Host,
+            Port = uri.Port,
+            Username = Uri.UnescapeDataString(userInfo[0]),
+            Password = Uri.UnescapeDataString(userInfo[1]),
+            Database = dbName,
+            SslMode = SslMode.Require,
+            Pooling = true
+        };
+
+        return builder.ConnectionString;
     }
-    catch (Exception ex) { Console.WriteLine($"Fehler beim Speichern: {ex.Message}"); }
+    catch
+    {
+        return "";
+    }
+}
+
+void EnsurePostgresSchema()
+{
+    using var conn = new NpgsqlConnection(postgresConnectionString);
+    conn.Open();
+
+    const string sql = @"
+CREATE TABLE IF NOT EXISTS user_state_secure (
+    user_key TEXT PRIMARY KEY,
+    data JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);";
+
+    using var cmd = new NpgsqlCommand(sql, conn);
+    cmd.ExecuteNonQuery();
+}
+
+Dictionary<long, UserState> LoadUserDataFromPostgres()
+{
+    var result = new Dictionary<long, UserState>();
+
+    using var conn = new NpgsqlConnection(postgresConnectionString);
+    conn.Open();
+
+    using var cmd = new NpgsqlCommand("SELECT data::text FROM user_state_secure", conn);
+    using var reader = cmd.ExecuteReader();
+
+    while (reader.Read())
+    {
+        var json = reader.GetString(0);
+        var persisted = JsonSerializer.Deserialize<PersistedUserState>(json);
+        if (persisted != null && !string.IsNullOrWhiteSpace(persisted.ChatId))
+        {
+            long chatId;
+            try
+            {
+                chatId = DecryptChatId(persisted.ChatId);
+            }
+            catch
+            {
+                continue;
+            }
+
+            result[chatId] = ToUserState(persisted);
+        }
+    }
+
+    return result;
+}
+
+void SaveUserDataToPostgres(Dictionary<long, PersistedUserState> toSave)
+{
+    using var conn = new NpgsqlConnection(postgresConnectionString);
+    conn.Open();
+
+    using var tx = conn.BeginTransaction();
+
+    using (var clearCmd = new NpgsqlCommand("DELETE FROM user_state_secure", conn, tx))
+    {
+        clearCmd.ExecuteNonQuery();
+    }
+
+    foreach (var (chatId, state) in toSave)
+    {
+        var payload = JsonSerializer.Serialize(state);
+        var userKey = GetUserStorageKey(chatId);
+        using var upsertCmd = new NpgsqlCommand(@"
+INSERT INTO user_state_secure(user_key, data, updated_at)
+VALUES (@user_key, @data::jsonb, NOW())
+ON CONFLICT (user_key)
+DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();", conn, tx);
+        upsertCmd.Parameters.AddWithValue("user_key", userKey);
+        upsertCmd.Parameters.AddWithValue("data", payload);
+        upsertCmd.ExecuteNonQuery();
+    }
+
+    tx.Commit();
+}
+
+byte[] GetEncryptionKey()
+{
+    var configured = Environment.GetEnvironmentVariable("WALLET_ENCRYPTION_KEY") ?? "";
+    if (!string.IsNullOrWhiteSpace(configured))
+    {
+        try
+        {
+            var key = Convert.FromBase64String(configured);
+            if (key.Length == 32) return key;
+            Console.WriteLine("WALLET_ENCRYPTION_KEY is not 32 bytes (Base64). Using fallback key.");
+        }
+        catch
+        {
+            Console.WriteLine("WALLET_ENCRYPTION_KEY is not valid Base64. Using fallback key.");
+        }
+    }
+
+    return SHA256.HashData(Encoding.UTF8.GetBytes($"{botToken}:wallet-storage"));
+}
+
+string GetUserStorageKey(long chatId)
+{
+    using var hmac = new HMACSHA256(encryptionKey);
+    var input = Encoding.UTF8.GetBytes(chatId.ToString(CultureInfo.InvariantCulture));
+    return Convert.ToHexString(hmac.ComputeHash(input)).ToLowerInvariant();
+}
+
+string EncryptChatId(long chatId) => EncryptValue(chatId.ToString(CultureInfo.InvariantCulture));
+
+long DecryptChatId(string payload)
+{
+    var plain = DecryptValue(payload);
+    if (!long.TryParse(plain, NumberStyles.Integer, CultureInfo.InvariantCulture, out var chatId))
+        throw new InvalidOperationException("Invalid chat id payload");
+
+    return chatId;
+}
+
+string BuildAlertKey(string address, long diggableAt, int days)
+{
+    var input = Encoding.UTF8.GetBytes($"{address.ToLowerInvariant()}|{diggableAt}|{days}");
+    using var hmac = new HMACSHA256(encryptionKey);
+    return Convert.ToHexString(hmac.ComputeHash(input)).ToLowerInvariant();
+}
+
+string EncryptAddress(string address)
+{
+    return EncryptValue(address);
+}
+
+string DecryptAddress(string payload)
+{
+    return DecryptValue(payload);
+}
+
+string EncryptValue(string value)
+{
+    var nonce = RandomNumberGenerator.GetBytes(12);
+    var plain = Encoding.UTF8.GetBytes(value);
+    var cipher = new byte[plain.Length];
+    var tag = new byte[16];
+
+    using var aes = new AesGcm(encryptionKey, 16);
+    aes.Encrypt(nonce, plain, cipher, tag);
+
+    var payload = new byte[nonce.Length + tag.Length + cipher.Length];
+    Buffer.BlockCopy(nonce, 0, payload, 0, nonce.Length);
+    Buffer.BlockCopy(tag, 0, payload, nonce.Length, tag.Length);
+    Buffer.BlockCopy(cipher, 0, payload, nonce.Length + tag.Length, cipher.Length);
+    return Convert.ToBase64String(payload);
+}
+
+string DecryptValue(string payload)
+{
+    var raw = Convert.FromBase64String(payload);
+    if (raw.Length < 28)
+        throw new InvalidOperationException("Invalid wallet payload");
+
+    var nonce = raw.AsSpan(0, 12).ToArray();
+    var tag = raw.AsSpan(12, 16).ToArray();
+    var cipher = raw.AsSpan(28).ToArray();
+    var plain = new byte[cipher.Length];
+
+    using var aes = new AesGcm(encryptionKey, 16);
+    aes.Decrypt(nonce, cipher, tag, plain);
+    return Encoding.UTF8.GetString(plain);
 }
 
 // --- Blockchain Helpers ---
@@ -180,7 +530,7 @@ string ShortAddr(string addr) =>
 
 string FormatTimeLeft(long seconds)
 {
-    if (seconds <= 0) return "JETZT CLAIMBAR";
+    if (seconds <= 0) return "CLAIMABLE NOW";
     var ts = TimeSpan.FromSeconds(seconds);
     if (ts.TotalDays >= 1)
         return $"{(int)ts.TotalDays}d {ts.Hours}h {ts.Minutes}m";
@@ -205,7 +555,7 @@ string BuildStatusMessage(List<WalletStatus> wallets)
         if (w.Balance == BigInteger.Zero)
         {
             sb.AppendLine($"{link}");
-            sb.AppendLine($"  Keine DEAD Token");
+            sb.AppendLine($"  No DEAD tokens");
             sb.AppendLine();
             continue;
         }
@@ -215,14 +565,14 @@ string BuildStatusMessage(List<WalletStatus> wallets)
 
         if (w.IsClaimable)
         {
-            sb.AppendLine($"  Status: CLAIMBAR");
+            sb.AppendLine($"  Status: CLAIMABLE");
             if (w.ClaimableAmount > 0)
-                sb.AppendLine($"  Claimbar: {FormatDead(w.ClaimableAmount)} DEAD");
+                sb.AppendLine($"  Claimable: {FormatDead(w.ClaimableAmount)} DEAD");
         }
         else
         {
-            sb.AppendLine($"  Claimbar in: {FormatTimeLeft(w.TimeLeftSeconds)}");
-            sb.AppendLine($"  Claimbar ab: {FormatDateTime(w.DiggableAt)}");
+            sb.AppendLine($"  Claimable in: {FormatTimeLeft(w.TimeLeftSeconds)}");
+            sb.AppendLine($"  Claimable from: {FormatDateTime(w.DiggableAt)}");
         }
         sb.AppendLine();
     }
@@ -252,13 +602,15 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
         {
             await SendMsg(chatId,
                 "<b>DEAD Inaktive Tracker Bot</b>\n\n" +
-                "Tracke Wallet-Adressen und sieh wann sie claimbar werden.\n\n" +
-                "<b>Befehle:</b>\n" +
-                "/add <code>0x...</code> - Wallet hinzufuegen\n" +
-                "/remove <code>0x...</code> - Wallet entfernen\n" +
-                "/list - Alle gespeicherten Adressen\n" +
-                "/status - Status aller Wallets\n" +
-                "/clear - Alle Adressen loeschen");
+                "Track wallet addresses and see when they become claimable.\n\n" +
+                "<b>Commands:</b>\n" +
+                "/add <code>0x...</code> - Add wallet\n" +
+                "/remove <code>0x...</code> - Remove wallet\n" +
+                "/list - List all saved wallets\n" +
+                "/status - Show status of all wallets\n" +
+                "/setreminder <code>days</code> - Set custom pre-alert\n" +
+                "/clear - Delete all wallets\n\n" +
+                "Fixed alerts: 14, 7, and 1 day before claimable.");
             return;
         }
 
@@ -267,32 +619,50 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
             var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 2)
             {
-                await SendMsg(chatId, "Benutzung: /add <code>0x...</code>");
+                await SendMsg(chatId, "Usage: /add <code>0x...</code>");
                 return;
             }
 
             var addr = parts[1].Trim().ToLowerInvariant();
             if (!IsValidAddress(addr))
             {
-                await SendMsg(chatId, "Ungueltige Wallet-Adresse. Format: <code>0x</code> + 40 Hex-Zeichen");
+                await SendMsg(chatId, "Invalid wallet address. Format: <code>0x</code> + 40 hex characters.");
                 return;
             }
 
-            var userAddrs = userData.GetOrAdd(chatId, _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-            if (userAddrs.Count >= 20)
+            var userState = userData.GetOrAdd(chatId, _ => new UserState());
+            int count;
+            var tooMany = false;
+            var duplicate = false;
+            lock (userState.SyncRoot)
             {
-                await SendMsg(chatId, "Maximum 20 Adressen erreicht. Entferne zuerst eine mit /remove");
+                if (userState.Wallets.Count >= 20)
+                {
+                    tooMany = true;
+                }
+
+                if (!tooMany && !userState.Wallets.Add(addr))
+                {
+                    duplicate = true;
+                }
+
+                count = userState.Wallets.Count;
+            }
+
+            if (tooMany)
+            {
+                await SendMsg(chatId, "Maximum of 20 wallets reached. Remove one first with /remove.");
                 return;
             }
 
-            if (!userAddrs.Add(addr))
+            if (duplicate)
             {
-                await SendMsg(chatId, "Adresse ist bereits gespeichert.");
+                await SendMsg(chatId, "Wallet is already saved.");
                 return;
             }
 
             SaveUserData();
-            await SendMsg(chatId, $"Adresse hinzugefuegt: <code>{addr}</code>\n\nDu trackst jetzt {userAddrs.Count} Adresse(n).");
+            await SendMsg(chatId, $"Wallet added: <code>{addr}</code>\n\nYou now track {count} wallet(s). Wallet addresses are stored encrypted.");
             return;
         }
 
@@ -301,53 +671,128 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
             var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 2)
             {
-                await SendMsg(chatId, "Benutzung: /remove <code>0x...</code>");
+                await SendMsg(chatId, "Usage: /remove <code>0x...</code>");
                 return;
             }
 
             var addr = parts[1].Trim().ToLowerInvariant();
-            if (!userData.TryGetValue(chatId, out var addrs) || !addrs.Remove(addr))
+            if (!userData.TryGetValue(chatId, out var userState))
             {
-                await SendMsg(chatId, "Adresse nicht gefunden.");
+                await SendMsg(chatId, "Wallet not found.");
+                return;
+            }
+
+            int count;
+            var removedAddress = true;
+            lock (userState.SyncRoot)
+            {
+                if (!userState.Wallets.Remove(addr))
+                {
+                    removedAddress = false;
+                }
+
+                count = userState.Wallets.Count;
+            }
+
+            if (!removedAddress)
+            {
+                await SendMsg(chatId, "Wallet not found.");
                 return;
             }
 
             SaveUserData();
-            await SendMsg(chatId, $"Adresse entfernt: <code>{addr}</code>\n\nDu trackst jetzt {addrs.Count} Adresse(n).");
+            await SendMsg(chatId, $"Wallet removed: <code>{addr}</code>\n\nYou now track {count} wallet(s).");
             return;
         }
 
         if (text == "/list")
         {
-            if (!userData.TryGetValue(chatId, out var addrs) || addrs.Count == 0)
+            if (!userData.TryGetValue(chatId, out var userState))
             {
-                await SendMsg(chatId, "Keine Adressen gespeichert. Fuege eine hinzu mit /add <code>0x...</code>");
+                await SendMsg(chatId, "No wallets saved. Add one with /add <code>0x...</code>.");
+                return;
+            }
+
+            List<string> addrs;
+            int reminderDays;
+            lock (userState.SyncRoot)
+            {
+                addrs = userState.Wallets.OrderBy(x => x).ToList();
+                reminderDays = userState.ReminderDays;
+            }
+
+            if (addrs.Count == 0)
+            {
+                await SendMsg(chatId, "No wallets saved. Add one with /add <code>0x...</code>.");
                 return;
             }
 
             var sb = new StringBuilder();
-            sb.AppendLine($"<b>Gespeicherte Adressen ({addrs.Count}):</b>\n");
+            sb.AppendLine($"<b>Saved wallets ({addrs.Count}):</b>\n");
             int n = 1;
             foreach (var a in addrs)
             {
                 sb.AppendLine($"{n}. <code>{a}</code>");
                 n++;
             }
+            sb.AppendLine();
+            sb.AppendLine($"Custom pre-alert: {reminderDays} days");
+            sb.AppendLine("Fixed pre-alerts: 14, 7, 1 days");
             await SendMsg(chatId, sb.ToString());
             return;
         }
 
         if (text == "/status")
         {
-            if (!userData.TryGetValue(chatId, out var addrs) || addrs.Count == 0)
+            if (!userData.TryGetValue(chatId, out var userState))
             {
-                await SendMsg(chatId, "Keine Adressen gespeichert. Fuege eine hinzu mit /add <code>0x...</code>");
+                await SendMsg(chatId, "No wallets saved. Add one with /add <code>0x...</code>.");
                 return;
             }
 
-            await SendMsg(chatId, "Lade On-Chain Daten...");
+            List<string> addrs;
+            lock (userState.SyncRoot)
+            {
+                addrs = userState.Wallets.ToList();
+            }
+
+            if (addrs.Count == 0)
+            {
+                await SendMsg(chatId, "No wallets saved. Add one with /add <code>0x...</code>.");
+                return;
+            }
+
+            await SendMsg(chatId, "Loading on-chain data...");
             var wallets = await QueryWallets(addrs);
             await SendMsg(chatId, BuildStatusMessage(wallets));
+            return;
+        }
+
+        if (text.StartsWith("/setreminder"))
+        {
+            var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2 || !int.TryParse(parts[1], out var days))
+            {
+                await SendMsg(chatId, "Usage: /setreminder <code>days</code>\nExample: <code>/setreminder 5</code>");
+                return;
+            }
+
+            if (days < MIN_CUSTOM_REMINDER_DAYS || days > MAX_CUSTOM_REMINDER_DAYS)
+            {
+                await SendMsg(chatId, $"Please choose a value between {MIN_CUSTOM_REMINDER_DAYS} and {MAX_CUSTOM_REMINDER_DAYS} days.");
+                return;
+            }
+
+            var state = userData.GetOrAdd(chatId, _ => new UserState());
+            lock (state.SyncRoot)
+            {
+                state.ReminderDays = days;
+            }
+            SaveUserData();
+
+            await SendMsg(chatId,
+                $"Custom pre-alert saved: {days} days before claimable.\n" +
+                "You will still receive fixed alerts at 14, 7, and 1 day.");
             return;
         }
 
@@ -355,25 +800,31 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
         {
             if (userData.TryRemove(chatId, out var removed))
             {
+                int removedCount;
+                lock (removed.SyncRoot)
+                {
+                    removedCount = removed.Wallets.Count;
+                }
+
                 SaveUserData();
-                await SendMsg(chatId, $"{removed.Count} Adresse(n) geloescht.");
+                await SendMsg(chatId, $"{removedCount} wallet(s) deleted.");
             }
             else
             {
-                await SendMsg(chatId, "Keine Adressen vorhanden.");
+                await SendMsg(chatId, "No wallets found.");
             }
             return;
         }
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"Fehler fuer Chat {chatId}: {ex.Message}");
-        await SendMsg(chatId, $"Fehler: {ex.Message[..Math.Min(200, ex.Message.Length)]}");
+        Console.WriteLine($"Error for chat {chatId}: {ex.Message}");
+        await SendMsg(chatId, $"Error: {ex.Message[..Math.Min(200, ex.Message.Length)]}");
     }
 }
 
 // --- Start ---
-Console.WriteLine("DEAD Inaktive Tracker Bot startet...");
+Console.WriteLine("DEAD Inactive Tracker Bot starting...");
 Console.WriteLine($"Contract: {DEAD_CONTRACT}");
 Console.WriteLine($"RPC: {rpcUrl}");
 Console.WriteLine($"Userdaten: {dataFile}");
@@ -384,18 +835,21 @@ await botClient.DeleteWebhook(dropPendingUpdates: true, cancellationToken: cts.T
 // Register commands in Telegram menu
 await botClient.SetMyCommands(new[]
 {
-    new Telegram.Bot.Types.BotCommand { Command = "status", Description = "Status aller Wallets abfragen" },
-    new Telegram.Bot.Types.BotCommand { Command = "add", Description = "Wallet-Adresse hinzufuegen" },
-    new Telegram.Bot.Types.BotCommand { Command = "remove", Description = "Wallet-Adresse entfernen" },
-    new Telegram.Bot.Types.BotCommand { Command = "list", Description = "Alle gespeicherten Adressen" },
-    new Telegram.Bot.Types.BotCommand { Command = "clear", Description = "Alle Adressen loeschen" },
-    new Telegram.Bot.Types.BotCommand { Command = "help", Description = "Hilfe anzeigen" },
+    new Telegram.Bot.Types.BotCommand { Command = "status", Description = "Show status for all wallets" },
+    new Telegram.Bot.Types.BotCommand { Command = "add", Description = "Add a wallet address" },
+    new Telegram.Bot.Types.BotCommand { Command = "remove", Description = "Remove a wallet address" },
+    new Telegram.Bot.Types.BotCommand { Command = "list", Description = "List all saved wallets" },
+    new Telegram.Bot.Types.BotCommand { Command = "setreminder", Description = "Set custom pre-alert in days" },
+    new Telegram.Bot.Types.BotCommand { Command = "clear", Description = "Delete all wallet addresses" },
+    new Telegram.Bot.Types.BotCommand { Command = "help", Description = "Show help" },
 }, cancellationToken: cts.Token);
-Console.WriteLine("Bot-Befehle registriert.");
+Console.WriteLine("Bot commands registered.");
+
+_ = Task.Run(() => RunAlertLoop(cts.Token), cts.Token);
 
 // Telegram polling
 int offset = 0;
-Console.WriteLine("Bot laeuft! Ctrl+C zum Beenden.");
+Console.WriteLine("Bot is running! Press Ctrl+C to stop.");
 
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
@@ -415,6 +869,90 @@ while (!cts.Token.IsCancellationRequested)
     {
         Console.WriteLine($"Polling error: {ex.Message}");
         await Task.Delay(5000);
+    }
+}
+
+async Task RunAlertLoop(CancellationToken token)
+{
+    while (!token.IsCancellationRequested)
+    {
+        try
+        {
+            foreach (var (chatId, state) in userData)
+            {
+                List<string> wallets;
+                int customReminder;
+                lock (state.SyncRoot)
+                {
+                    wallets = state.Wallets.ToList();
+                    customReminder = state.ReminderDays;
+                }
+
+                if (wallets.Count == 0) continue;
+
+                var statuses = await QueryWallets(wallets);
+                var reminderDays = FIXED_REMINDER_DAYS
+                    .Append(customReminder)
+                    .Where(d => d >= MIN_CUSTOM_REMINDER_DAYS && d <= MAX_CUSTOM_REMINDER_DAYS)
+                    .Distinct()
+                    .OrderByDescending(d => d)
+                    .ToList();
+
+                var shouldPersist = false;
+                foreach (var w in statuses)
+                {
+                    if (w.IsClaimable || w.TimeLeftSeconds <= 0)
+                        continue;
+
+                    foreach (var days in reminderDays)
+                    {
+                        var threshold = days * 24L * 60L * 60L;
+                        var lowerBound = (days - 1) * 24L * 60L * 60L;
+
+                        if (w.TimeLeftSeconds <= threshold && w.TimeLeftSeconds > lowerBound)
+                        {
+                            var alertKey = BuildAlertKey(w.Address, w.DiggableAt, days);
+                            var created = false;
+
+                            lock (state.SyncRoot)
+                            {
+                                created = state.SentAlerts.Add(alertKey);
+                            }
+
+                            if (!created) continue;
+
+                            shouldPersist = true;
+                            await SendMsg(
+                                chatId,
+                                $"<b>Reminder ({days} days)</b>\n" +
+                                $"Wallet: <code>{w.Address}</code>\n" +
+                                $"Claimable in: {FormatTimeLeft(w.TimeLeftSeconds)}\n" +
+                                $"Claimable from: {FormatDateTime(w.DiggableAt)}");
+                        }
+                    }
+                }
+
+                if (shouldPersist)
+                    SaveUserData();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            break;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Alert loop error: {ex.Message}");
+        }
+
+        try
+        {
+            await Task.Delay(ALERT_CHECK_INTERVAL, token);
+        }
+        catch (OperationCanceledException)
+        {
+            break;
+        }
     }
 }
 
@@ -456,4 +994,26 @@ class Call3
 
     [Nethereum.ABI.FunctionEncoding.Attributes.Parameter("bytes", "callData", 3)]
     public byte[] CallData { get; set; } = Array.Empty<byte>();
+}
+
+class UserState
+{
+    public HashSet<string> Wallets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public int ReminderDays { get; set; } = 3;
+    public HashSet<string> SentAlerts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public object SyncRoot { get; } = new();
+}
+
+class PersistedUserState
+{
+    public string ChatId { get; set; } = "";
+    public List<string> Wallets { get; set; } = new();
+    public int ReminderDays { get; set; } = 3;
+    public List<string> SentAlerts { get; set; } = new();
+}
+
+class PersistedUserRecord
+{
+    public string UserKey { get; set; } = "";
+    public PersistedUserState Data { get; set; } = new();
 }
