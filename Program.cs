@@ -974,10 +974,39 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
 
         if (text == "/debugfees")
         {
+            if (!userData.TryGetValue(chatId, out var dbgState)) { await SendMsg(chatId, "No wallets."); return; }
+            List<string> dbgWallets;
+            lock (dbgState.SyncRoot) { dbgWallets = dbgState.Wallets.ToList(); }
+
             var sb2 = new StringBuilder();
             sb2.AppendLine("<b>Fee Debug</b>");
-            sb2.AppendLine($"BASESCAN_API_KEY: {(string.IsNullOrEmpty(basescanApiKey) ? "NOT SET ❌" : "set ✓")}");
-            sb2.AppendLine($"Tracker: {(string.IsNullOrEmpty(dividendTrackerAddress) ? "NOT READ" : dividendTrackerAddress)}");
+            sb2.AppendLine($"API Key: {(string.IsNullOrEmpty(basescanApiKey) ? "NOT SET" : basescanApiKey[..6] + "...")}");
+            sb2.AppendLine();
+
+            foreach (var dbgWallet in dbgWallets)
+            {
+                sb2.AppendLine($"<code>{dbgWallet}</code>");
+                foreach (var token in REWARD_TOKENS)
+                {
+                    var url = $"https://api.basescan.org/api?module=account&action=tokentx" +
+                              $"&address={dbgWallet}&contractaddress={token.Address}" +
+                              $"&startblock=0&endblock=99999999&sort=desc&page=1&offset=5&apikey={basescanApiKey}";
+                    try
+                    {
+                        var raw = await httpClient.GetStringAsync(url);
+                        using var doc = JsonDocument.Parse(raw);
+                        var status = doc.RootElement.GetProperty("status").GetString();
+                        var message = doc.RootElement.GetProperty("message").GetString();
+                        var count = status == "1" ? doc.RootElement.GetProperty("result").GetArrayLength() : 0;
+                        sb2.AppendLine($"  {token.Symbol}: status={status} msg={message} results={count}");
+                    }
+                    catch (Exception ex)
+                    {
+                        sb2.AppendLine($"  {token.Symbol}: EXCEPTION – {ex.Message[..Math.Min(60, ex.Message.Length)]}");
+                    }
+                    await Task.Delay(250);
+                }
+            }
             await SendMsg(chatId, sb2.ToString());
             return;
         }
