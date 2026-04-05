@@ -954,6 +954,50 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
             return;
         }
 
+        if (text == "/debugfees")
+        {
+            if (!userData.TryGetValue(chatId, out var dbgState)) { await SendMsg(chatId, "No wallets."); return; }
+            List<string> dbgWallets;
+            lock (dbgState.SyncRoot) { dbgWallets = dbgState.Wallets.ToList(); }
+            if (dbgWallets.Count == 0) { await SendMsg(chatId, "No wallets."); return; }
+
+            var curBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
+            var fbBlock = Math.Max(0L, curBlock - BLOCKS_PER_WEEK);
+            var sb2 = new StringBuilder();
+            sb2.AppendLine($"<b>Fee Debug</b>");
+            sb2.AppendLine($"Current block: {curBlock}");
+            sb2.AppendLine($"From block: {fbBlock} (last {BLOCKS_PER_WEEK} blocks)");
+            sb2.AppendLine($"Tracker: {(string.IsNullOrEmpty(dividendTrackerAddress) ? "NOT READ" : dividendTrackerAddress)}");
+            sb2.AppendLine();
+
+            foreach (var wallet in dbgWallets)
+            {
+                var paddedWallet = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
+                sb2.AppendLine($"Wallet: <code>{wallet}</code>");
+                foreach (var token in REWARD_TOKENS)
+                {
+                    var filter = new NewFilterInput
+                    {
+                        Address = new[] { token.Address },
+                        FromBlock = new BlockParameter((ulong)fbBlock),
+                        ToBlock = new BlockParameter((ulong)curBlock),
+                        Topics = new object[] { ERC20_TRANSFER_TOPIC, null!, paddedWallet }
+                    };
+                    try
+                    {
+                        var logs = await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(filter));
+                        sb2.AppendLine($"  {token.Symbol}: {logs.Length} transfer(s) found");
+                    }
+                    catch (Exception ex)
+                    {
+                        sb2.AppendLine($"  {token.Symbol}: ERROR – {ex.Message[..Math.Min(80, ex.Message.Length)]}");
+                    }
+                }
+            }
+            await SendMsg(chatId, sb2.ToString());
+            return;
+        }
+
         if (text == "/clear")
         {
             if (userData.TryRemove(chatId, out var removed))
