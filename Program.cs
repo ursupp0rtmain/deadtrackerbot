@@ -544,12 +544,8 @@ async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(
     foreach (var w in wallets)
         result[w.ToLowerInvariant()] = new Dictionary<string, BigInteger>(StringComparer.OrdinalIgnoreCase);
 
-    if (string.IsNullOrEmpty(dividendTrackerAddress))
-        return result;
-
     var currentBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
     var fromBlock = Math.Max(0L, currentBlock - BLOCKS_PER_WEEK);
-    var paddedTracker = "0x000000000000000000000000" + dividendTrackerAddress.Replace("0x", "");
 
     foreach (var wallet in wallets)
     {
@@ -558,12 +554,13 @@ async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(
 
         foreach (var token in REWARD_TOKENS)
         {
+            // topic[1] = null → match any sender; topic[2] = wallet → only transfers TO this wallet
             var filter = new NewFilterInput
             {
                 Address = new[] { token.Address },
                 FromBlock = new BlockParameter((ulong)fromBlock),
                 ToBlock = new BlockParameter((ulong)currentBlock),
-                Topics = new object[] { ERC20_TRANSFER_TOPIC, paddedTracker, paddedWallet }
+                Topics = new object[] { ERC20_TRANSFER_TOPIC, null!, paddedWallet }
             };
 
             FilterLog[] logs;
@@ -602,14 +599,6 @@ string BuildWeeklyFeeReport(Dictionary<string, Dictionary<string, BigInteger>> f
     sb.AppendLine("<b>Weekly Fee Report</b>");
     sb.AppendLine($"<i>{weekStart:dd.MM.yyyy} – {weekEnd:dd.MM.yyyy}</i>");
     sb.AppendLine();
-
-    if (string.IsNullOrEmpty(dividendTrackerAddress))
-    {
-        sb.AppendLine("Dividend tracker address unavailable.");
-        return sb.ToString().TrimEnd();
-    }
-
-    var tokenDecimals = REWARD_TOKENS.ToDictionary(t => t.Symbol, t => t.Decimals, StringComparer.OrdinalIgnoreCase);
 
     foreach (var wallet in allWallets)
     {
