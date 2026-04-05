@@ -541,11 +541,46 @@ const string ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f16
 const long BLOCKS_PER_WEEK = 302_400L;
 const int LOG_CHUNK = 2_000; // safe limit for most public RPCs
 
-async Task<List<FilterLog>> GetLogsChunked(string tokenAddress, string paddedTo, long fromBlock, long toBlock)
+async Task<List<string>> GetLogsRaw(string tokenAddress, string paddedTo, long fromBlock, long toBlock)
 {
-    var all = new List<FilterLog>();
-    var tasks = new List<Task<FilterLog[]>>();
+    // Direct JSON-RPC call — bypasses Nethereum topic serialisation issues
+    var payload = JsonSerializer.Serialize(new
+    {
+        jsonrpc = "2.0", id = 1, method = "eth_getLogs",
+        @params = new object[]
+        {
+            new
+            {
+                address = tokenAddress,
+                fromBlock = "0x" + fromBlock.ToString("X"),
+                toBlock   = "0x" + toBlock.ToString("X"),
+                topics    = new object?[] { ERC20_TRANSFER_TOPIC, null, paddedTo }
+            }
+        }
+    });
+
+    var resp = await httpClient.PostAsync(rpcUrl,
+        new StringContent(payload, Encoding.UTF8, "application/json"));
+    var body = await resp.Content.ReadAsStringAsync();
+
+    using var doc = JsonDocument.Parse(body);
+    if (doc.RootElement.TryGetProperty("error", out var err))
+        throw new Exception(err.TryGetProperty("message", out var m) ? m.GetString() : "RPC error");
+
+    var dataList = new List<string>();
+    if (doc.RootElement.TryGetProperty("result", out var arr))
+        foreach (var log in arr.EnumerateArray())
+            if (log.TryGetProperty("data", out var d))
+                dataList.Add(d.GetString() ?? "0x");
+
+    return dataList;
+}
+
+async Task<List<string>> GetLogsChunked(string tokenAddress, string paddedTo, long fromBlock, long toBlock)
+{
+    var all = new List<string>();
     var sem = new SemaphoreSlim(5);
+    var tasks = new List<Task<List<string>>>();
 
     for (var start = fromBlock; start <= toBlock; start += LOG_CHUNK)
     {
@@ -554,25 +589,13 @@ async Task<List<FilterLog>> GetLogsChunked(string tokenAddress, string paddedTo,
         tasks.Add(Task.Run(async () =>
         {
             await sem.WaitAsync();
-            try
-            {
-                var f = new NewFilterInput
-                {
-                    Address = new[] { tokenAddress },
-                    FromBlock = new BlockParameter((ulong)s),
-                    ToBlock = new BlockParameter((ulong)e),
-                    Topics = new object[] { ERC20_TRANSFER_TOPIC, null!, paddedTo }
-                };
-                return await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(f));
-            }
-            catch { return Array.Empty<FilterLog>(); }
+            try   { return await RetryAsync(() => GetLogsRaw(tokenAddress, paddedTo, s, e)); }
+            catch { return new List<string>(); }
             finally { sem.Release(); }
         }));
     }
 
-    foreach (var t in tasks)
-        all.AddRange(await t);
-
+    foreach (var t in tasks) all.AddRange(await t);
     return all;
 }
 
@@ -594,12 +617,12 @@ async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(
         {
             try
             {
-                var logs = await GetLogsChunked(token.Address, paddedWallet, fromBlock, currentBlock);
+                var dataFields = await GetLogsChunked(token.Address, paddedWallet, fromBlock, currentBlock);
                 var total = BigInteger.Zero;
-                foreach (var log in logs)
+                foreach (var data in dataFields)
                 {
-                    var dataHex = (log.Data ?? "0x").Replace("0x", "").PadLeft(64, '0');
-                    try { total += new BigInteger(Convert.FromHexString(dataHex), isUnsigned: true, isBigEndian: true); }
+                    var hex = data.Replace("0x", "").PadLeft(64, '0');
+                    try { total += new BigInteger(Convert.FromHexString(hex), isUnsigned: true, isBigEndian: true); }
                     catch { }
                 }
                 if (total > BigInteger.Zero)
@@ -1006,17 +1029,10 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
                 var paddedW = "0x000000000000000000000000" + dbgWallet.Replace("0x", "").ToLowerInvariant();
                 foreach (var token in REWARD_TOKENS)
                 {
-                    var f = new NewFilterInput
+                        try
                     {
-                        Address = new[] { token.Address },
-                        FromBlock = new BlockParameter((ulong)testFrom),
-                        ToBlock = new BlockParameter((ulong)curBlock),
-                        Topics = new object[] { ERC20_TRANSFER_TOPIC, null!, paddedW }
-                    };
-                    try
-                    {
-                        var logs = await web3.Eth.Filters.GetLogs.SendRequestAsync(f);
-                        sb2.AppendLine($"  {token.Symbol}: {logs.Length} transfer(s) in last {LOG_CHUNK} blocks");
+                        var logs = await GetLogsRaw(token.Address, paddedW, testFrom, curBlock);
+                        sb2.AppendLine($"  {token.Symbol}: {logs.Count} transfer(s) in last {LOG_CHUNK} blocks");
                     }
                     catch (Exception ex)
                     {
