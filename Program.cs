@@ -36,6 +36,8 @@ var ALERT_CHECK_INTERVAL = TimeSpan.FromMinutes(5);
 
 var rpcUrl = Environment.GetEnvironmentVariable("BASE_RPC_URL") ?? "https://mainnet.base.org";
 var botToken = Environment.GetEnvironmentVariable("TELEGRAM_BOT_TOKEN") ?? "";
+var basescanApiKey = Environment.GetEnvironmentVariable("BASESCAN_API_KEY") ?? "";
+var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 var dataDir = Environment.GetEnvironmentVariable("DATA_DIR") ?? AppContext.BaseDirectory;
 var dataFile = Path.Combine(dataDir, "userdata.json");
 var databaseUrl = Environment.GetEnvironmentVariable("DATABASE_URL") ?? "";
@@ -431,10 +433,7 @@ byte[] balanceOfSelector = Convert.FromHexString("70a08231");
 byte[] lastTransferTimeSelector = Convert.FromHexString("0d2d8a31");
 byte[] isClaimableSelector = Convert.FromHexString("292fec04");
 byte[] getClaimableAmountSelector = Convert.FromHexString("e12f3a61");
-const long BLOCKS_PER_WEEK = 302_400L; // ~2s block time on Base
 const string UNDEAD_CONTRACT = "0xc338d75f175ea57777ddc3b933bbfa0c1344ad24";
-// Standard ERC-20 Transfer event topic (keccak256 of Transfer(address,address,uint256))
-const string ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 var REWARD_TOKENS = new[]
 {
@@ -536,7 +535,7 @@ async Task<List<WalletStatus>> QueryWallets(IEnumerable<string> addresses)
     return results;
 }
 
-// --- Fee Tracking ---
+// --- Fee Tracking via Basescan API ---
 // Returns: wallet (lowercase) -> symbol -> total amount in token's native decimals
 async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(List<string> wallets)
 {
@@ -544,39 +543,53 @@ async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(
     foreach (var w in wallets)
         result[w.ToLowerInvariant()] = new Dictionary<string, BigInteger>(StringComparer.OrdinalIgnoreCase);
 
-    var currentBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
-    var fromBlock = Math.Max(0L, currentBlock - BLOCKS_PER_WEEK);
+    if (string.IsNullOrEmpty(basescanApiKey))
+        return result;
+
+    var weekAgoUnix = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeSeconds();
+    var apiKey = basescanApiKey;
 
     foreach (var wallet in wallets)
     {
         var key = wallet.ToLowerInvariant();
-        var paddedWallet = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
-
         foreach (var token in REWARD_TOKENS)
         {
-            // topic[1] = null → match any sender; topic[2] = wallet → only transfers TO this wallet
-            var filter = new NewFilterInput
+            var url = $"https://api.basescan.org/api?module=account&action=tokentx" +
+                      $"&address={wallet}&contractaddress={token.Address}" +
+                      $"&startblock=0&endblock=99999999&sort=asc&apikey={apiKey}";
+            try
             {
-                Address = new[] { token.Address },
-                FromBlock = new BlockParameter((ulong)fromBlock),
-                ToBlock = new BlockParameter((ulong)currentBlock),
-                Topics = new object[] { ERC20_TRANSFER_TOPIC, null!, paddedWallet }
-            };
+                var json = await RetryAsync(async () =>
+                {
+                    var raw = await httpClient.GetStringAsync(url);
+                    return JsonDocument.Parse(raw);
+                });
 
-            FilterLog[] logs;
-            try { logs = await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(filter)); }
-            catch (Exception ex) { Console.WriteLine($"GetLogs error ({token.Symbol}) for {wallet}: {ex.Message}"); continue; }
+                var status = json.RootElement.GetProperty("status").GetString();
+                if (status != "1") continue;
 
-            var total = BigInteger.Zero;
-            foreach (var log in logs)
+                var total = BigInteger.Zero;
+                foreach (var tx in json.RootElement.GetProperty("result").EnumerateArray())
+                {
+                    var ts = long.Parse(tx.GetProperty("timeStamp").GetString() ?? "0");
+                    if (ts < weekAgoUnix) continue;
+
+                    var to = tx.GetProperty("to").GetString() ?? "";
+                    if (!to.Equals(wallet, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    if (BigInteger.TryParse(tx.GetProperty("value").GetString() ?? "0", out var amount))
+                        total += amount;
+                }
+
+                if (total > BigInteger.Zero)
+                    result[key][token.Symbol] = total;
+            }
+            catch (Exception ex)
             {
-                var dataHex = (log.Data ?? "0x").Replace("0x", "").PadLeft(64, '0');
-                try { total += new BigInteger(Convert.FromHexString(dataHex), isUnsigned: true, isBigEndian: true); }
-                catch { }
+                Console.WriteLine($"Basescan API error ({token.Symbol}) for {wallet}: {ex.Message}");
             }
 
-            if (total > BigInteger.Zero)
-                result[key][token.Symbol] = total;
+            await Task.Delay(250); // stay within free-tier rate limit (5 req/s)
         }
     }
 
@@ -948,6 +961,11 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
                 return;
             }
 
+            if (string.IsNullOrEmpty(basescanApiKey))
+            {
+                await SendMsg(chatId, "BASESCAN_API_KEY not set. Get a free key at basescan.org/apis and add it to your environment variables.");
+                return;
+            }
             await SendMsg(chatId, "Fetching on-chain fee data...");
             var fees = await QueryClaimedFees(reportWallets);
             await SendMsg(chatId, BuildWeeklyFeeReport(fees, reportWallets));
@@ -956,44 +974,10 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
 
         if (text == "/debugfees")
         {
-            if (!userData.TryGetValue(chatId, out var dbgState)) { await SendMsg(chatId, "No wallets."); return; }
-            List<string> dbgWallets;
-            lock (dbgState.SyncRoot) { dbgWallets = dbgState.Wallets.ToList(); }
-            if (dbgWallets.Count == 0) { await SendMsg(chatId, "No wallets."); return; }
-
-            var curBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
-            var fbBlock = Math.Max(0L, curBlock - BLOCKS_PER_WEEK);
             var sb2 = new StringBuilder();
-            sb2.AppendLine($"<b>Fee Debug</b>");
-            sb2.AppendLine($"Current block: {curBlock}");
-            sb2.AppendLine($"From block: {fbBlock} (last {BLOCKS_PER_WEEK} blocks)");
+            sb2.AppendLine("<b>Fee Debug</b>");
+            sb2.AppendLine($"BASESCAN_API_KEY: {(string.IsNullOrEmpty(basescanApiKey) ? "NOT SET ❌" : "set ✓")}");
             sb2.AppendLine($"Tracker: {(string.IsNullOrEmpty(dividendTrackerAddress) ? "NOT READ" : dividendTrackerAddress)}");
-            sb2.AppendLine();
-
-            foreach (var wallet in dbgWallets)
-            {
-                var paddedWallet = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
-                sb2.AppendLine($"Wallet: <code>{wallet}</code>");
-                foreach (var token in REWARD_TOKENS)
-                {
-                    var filter = new NewFilterInput
-                    {
-                        Address = new[] { token.Address },
-                        FromBlock = new BlockParameter((ulong)fbBlock),
-                        ToBlock = new BlockParameter((ulong)curBlock),
-                        Topics = new object[] { ERC20_TRANSFER_TOPIC, null!, paddedWallet }
-                    };
-                    try
-                    {
-                        var logs = await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(filter));
-                        sb2.AppendLine($"  {token.Symbol}: {logs.Length} transfer(s) found");
-                    }
-                    catch (Exception ex)
-                    {
-                        sb2.AppendLine($"  {token.Symbol}: ERROR – {ex.Message[..Math.Min(80, ex.Message.Length)]}");
-                    }
-                }
-            }
             await SendMsg(chatId, sb2.ToString());
             return;
         }
