@@ -535,68 +535,90 @@ async Task<List<WalletStatus>> QueryWallets(IEnumerable<string> addresses)
     return results;
 }
 
-// --- Fee Tracking via chunked eth_getLogs ---
-// Returns: wallet (lowercase) -> symbol -> total amount in token's native decimals
-const string ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+// --- Fee Tracking ---
 const long BLOCKS_PER_WEEK = 302_400L;
-const int LOG_CHUNK = 2_000; // safe limit for most public RPCs
+const string ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const int LOG_CHUNK = 2_000;
 
+bool IsAlchemyRpc() => rpcUrl.Contains("alchemy.com", StringComparison.OrdinalIgnoreCase);
+
+// Alchemy-specific: alchemy_getAssetTransfers (no block-range limit on free tier)
+async Task<Dictionary<string, BigInteger>> AlchemyGetTransfers(string wallet, long fromBlock)
+{
+    var totals = new Dictionary<string, BigInteger>(StringComparer.OrdinalIgnoreCase);
+    var contractAddresses = REWARD_TOKENS.Select(t => t.Address).ToArray();
+    var fromHex = "0x" + fromBlock.ToString("X");
+    string? pageKey = null;
+
+    do
+    {
+        var p = new Dictionary<string, object?>
+        {
+            ["fromBlock"]         = fromHex,
+            ["toBlock"]           = "latest",
+            ["toAddress"]         = wallet,
+            ["category"]          = new[] { "erc20" },
+            ["contractAddresses"] = contractAddresses,
+            ["withMetadata"]      = false,
+            ["excludeZeroValue"]  = true,
+            ["maxCount"]          = "0x3e8"
+        };
+        if (pageKey != null) p["pageKey"] = pageKey;
+
+        var body = await RetryAsync(async () =>
+        {
+            var payload = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method = "alchemy_getAssetTransfers", @params = new[] { p } });
+            var r = await httpClient.PostAsync(rpcUrl, new StringContent(payload, Encoding.UTF8, "application/json"));
+            return await r.Content.ReadAsStringAsync();
+        });
+
+        using var doc = JsonDocument.Parse(body);
+        if (doc.RootElement.TryGetProperty("error", out var err))
+            throw new Exception(err.TryGetProperty("message", out var m) ? m.GetString() : "Alchemy error");
+
+        var resultEl = doc.RootElement.GetProperty("result");
+        foreach (var tx in resultEl.GetProperty("transfers").EnumerateArray())
+        {
+            if (!tx.TryGetProperty("rawContract", out var rc)) continue;
+            var addr = rc.TryGetProperty("address", out var a) ? a.GetString() ?? "" : "";
+            var valHex = rc.TryGetProperty("value", out var v) ? v.GetString() ?? "0x0" : "0x0";
+            var token = REWARD_TOKENS.FirstOrDefault(t => t.Address.Equals(addr, StringComparison.OrdinalIgnoreCase));
+            if (token == null) continue;
+            var hex = valHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? valHex[2..] : valHex;
+            if (!string.IsNullOrEmpty(hex) && BigInteger.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out var amount))
+            {
+                totals[token.Symbol] = totals.GetValueOrDefault(token.Symbol) + amount;
+            }
+        }
+
+        pageKey = resultEl.TryGetProperty("pageKey", out var pk) && pk.ValueKind == JsonValueKind.String
+            ? pk.GetString() : null;
+    }
+    while (pageKey != null);
+
+    return totals;
+}
+
+// Fallback: raw eth_getLogs in chunks for non-Alchemy RPCs
 async Task<List<string>> GetLogsRaw(string tokenAddress, string paddedTo, long fromBlock, long toBlock)
 {
-    // Direct JSON-RPC call — bypasses Nethereum topic serialisation issues
     var payload = JsonSerializer.Serialize(new
     {
         jsonrpc = "2.0", id = 1, method = "eth_getLogs",
-        @params = new object[]
-        {
-            new
-            {
-                address = tokenAddress,
-                fromBlock = "0x" + fromBlock.ToString("X"),
-                toBlock   = "0x" + toBlock.ToString("X"),
-                topics    = new object?[] { ERC20_TRANSFER_TOPIC, null, paddedTo }
-            }
-        }
+        @params = new object[] { new { address = tokenAddress,
+            fromBlock = "0x" + fromBlock.ToString("X"), toBlock = "0x" + toBlock.ToString("X"),
+            topics = new object?[] { ERC20_TRANSFER_TOPIC, null, paddedTo } } }
     });
-
-    var resp = await httpClient.PostAsync(rpcUrl,
-        new StringContent(payload, Encoding.UTF8, "application/json"));
+    var resp = await httpClient.PostAsync(rpcUrl, new StringContent(payload, Encoding.UTF8, "application/json"));
     var body = await resp.Content.ReadAsStringAsync();
-
     using var doc = JsonDocument.Parse(body);
     if (doc.RootElement.TryGetProperty("error", out var err))
         throw new Exception(err.TryGetProperty("message", out var m) ? m.GetString() : "RPC error");
-
-    var dataList = new List<string>();
+    var list = new List<string>();
     if (doc.RootElement.TryGetProperty("result", out var arr))
         foreach (var log in arr.EnumerateArray())
-            if (log.TryGetProperty("data", out var d))
-                dataList.Add(d.GetString() ?? "0x");
-
-    return dataList;
-}
-
-async Task<List<string>> GetLogsChunked(string tokenAddress, string paddedTo, long fromBlock, long toBlock)
-{
-    var all = new List<string>();
-    var sem = new SemaphoreSlim(5);
-    var tasks = new List<Task<List<string>>>();
-
-    for (var start = fromBlock; start <= toBlock; start += LOG_CHUNK)
-    {
-        var s = start;
-        var e = Math.Min(s + LOG_CHUNK - 1, toBlock);
-        tasks.Add(Task.Run(async () =>
-        {
-            await sem.WaitAsync();
-            try   { return await RetryAsync(() => GetLogsRaw(tokenAddress, paddedTo, s, e)); }
-            catch { return new List<string>(); }
-            finally { sem.Release(); }
-        }));
-    }
-
-    foreach (var t in tasks) all.AddRange(await t);
-    return all;
+            if (log.TryGetProperty("data", out var d)) list.Add(d.GetString() ?? "0x");
+    return list;
 }
 
 async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(List<string> wallets)
@@ -611,28 +633,48 @@ async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(
     foreach (var wallet in wallets)
     {
         var key = wallet.ToLowerInvariant();
-        var paddedWallet = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
-
-        foreach (var token in REWARD_TOKENS)
+        try
         {
-            try
+            Dictionary<string, BigInteger> walletTotals;
+            if (IsAlchemyRpc())
             {
-                var dataFields = await GetLogsChunked(token.Address, paddedWallet, fromBlock, currentBlock);
-                var total = BigInteger.Zero;
-                foreach (var data in dataFields)
+                walletTotals = await AlchemyGetTransfers(wallet, fromBlock);
+            }
+            else
+            {
+                walletTotals = new Dictionary<string, BigInteger>(StringComparer.OrdinalIgnoreCase);
+                var paddedWallet = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
+                var sem = new SemaphoreSlim(5);
+                foreach (var token in REWARD_TOKENS)
                 {
-                    var hex = data.Replace("0x", "").PadLeft(64, '0');
-                    try { total += new BigInteger(Convert.FromHexString(hex), isUnsigned: true, isBigEndian: true); }
-                    catch { }
+                    var tasks = new List<Task<List<string>>>();
+                    for (var start = fromBlock; start <= currentBlock; start += LOG_CHUNK)
+                    {
+                        var s = start; var e = Math.Min(s + LOG_CHUNK - 1, currentBlock);
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            await sem.WaitAsync();
+                            try   { return await RetryAsync(() => GetLogsRaw(token.Address, paddedWallet, s, e)); }
+                            catch { return new List<string>(); }
+                            finally { sem.Release(); }
+                        }));
+                    }
+                    var total = BigInteger.Zero;
+                    foreach (var t in tasks)
+                        foreach (var data in await t)
+                        {
+                            var hex = data.Replace("0x", "").PadLeft(64, '0');
+                            try { total += new BigInteger(Convert.FromHexString(hex), isUnsigned: true, isBigEndian: true); }
+                            catch { }
+                        }
+                    if (total > BigInteger.Zero) walletTotals[token.Symbol] = total;
                 }
-                if (total > BigInteger.Zero)
-                    result[key][token.Symbol] = total;
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"QueryFees error ({token.Symbol}) for {wallet}: {ex.Message}");
-            }
+
+            foreach (var (sym, amt) in walletTotals)
+                if (amt > BigInteger.Zero) result[key][sym] = amt;
         }
+        catch (Exception ex) { Console.WriteLine($"QueryFees error for {wallet}: {ex.Message}"); }
     }
 
     return result;
@@ -1031,8 +1073,17 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
                 {
                         try
                     {
-                        var logs = await GetLogsRaw(token.Address, paddedW, testFrom, curBlock);
-                        sb2.AppendLine($"  {token.Symbol}: {logs.Count} transfer(s) in last {LOG_CHUNK} blocks");
+                        if (IsAlchemyRpc())
+                        {
+                            var totals = await AlchemyGetTransfers(dbgWallet, testFrom);
+                            var amt = totals.TryGetValue(token.Symbol, out var v) ? v : BigInteger.Zero;
+                            sb2.AppendLine($"  {token.Symbol}: {(amt > 0 ? FormatTokenAmount(amt, token.Decimals) : "0")} (Alchemy API)");
+                        }
+                        else
+                        {
+                            var logs = await GetLogsRaw(token.Address, paddedW, testFrom, curBlock);
+                            sb2.AppendLine($"  {token.Symbol}: {logs.Count} transfer(s) in last {LOG_CHUNK} blocks");
+                        }
                     }
                     catch (Exception ex)
                     {
