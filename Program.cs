@@ -437,9 +437,10 @@ const string UNDEAD_CONTRACT = "0xc338d75f175ea57777ddc3b933bbfa0c1344ad24";
 
 var REWARD_TOKENS = new[]
 {
-    new RewardToken("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC",  6),
-    new RewardToken("0x4200000000000000000000000000000000000006", "WETH",  18),
-    new RewardToken("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", "cbBTC", 8),
+    new RewardToken("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC",   6),
+    new RewardToken("0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", "USDbC",  6),
+    new RewardToken("0x4200000000000000000000000000000000000006", "WETH",   18),
+    new RewardToken("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", "cbBTC",  8),
 };
 
 string dividendTrackerAddress = "";
