@@ -554,7 +554,7 @@ async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(
         var key = wallet.ToLowerInvariant();
         foreach (var token in REWARD_TOKENS)
         {
-            var url = $"https://api.basescan.org/api?module=account&action=tokentx" +
+            var url = $"https://api.etherscan.io/v2/api?chainid=8453&module=account&action=tokentx" +
                       $"&address={wallet}&contractaddress={token.Address}" +
                       $"&startblock=0&endblock=99999999&sort=asc&apikey={apiKey}";
             try
@@ -988,7 +988,7 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
                 sb2.AppendLine($"<code>{dbgWallet}</code>");
                 foreach (var token in REWARD_TOKENS)
                 {
-                    var url = $"https://api.basescan.org/api?module=account&action=tokentx" +
+                    var url = $"https://api.etherscan.io/v2/api?chainid=8453&module=account&action=tokentx" +
                               $"&address={dbgWallet}&contractaddress={token.Address}" +
                               $"&startblock=0&endblock=99999999&sort=desc&page=1&offset=5&apikey={basescanApiKey}";
                     try
