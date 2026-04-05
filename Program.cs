@@ -1058,11 +1058,11 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
             lock (dbgState.SyncRoot) { dbgWallets = dbgState.Wallets.ToList(); }
 
             var curBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
-            var testFrom = curBlock - LOG_CHUNK;
+            var testFrom = Math.Max(0L, curBlock - BLOCKS_PER_WEEK);
             var sb2 = new StringBuilder();
             sb2.AppendLine("<b>Fee Debug</b>");
             sb2.AppendLine($"RPC: {rpcUrl}");
-            sb2.AppendLine($"Test range: {testFrom}–{curBlock} ({LOG_CHUNK} blocks)");
+            sb2.AppendLine($"Range: block {testFrom}–{curBlock} (7 days)");
             sb2.AppendLine();
 
             foreach (var dbgWallet in dbgWallets)
