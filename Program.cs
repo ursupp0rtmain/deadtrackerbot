@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DotNetEnv;
+using Nethereum.RPC.Eth.DTOs;
 using Nethereum.Web3;
 using Npgsql;
 using Telegram.Bot;
@@ -109,7 +110,10 @@ void SaveUserData()
                             ChatId = EncryptChatId(kv.Key),
                             Wallets = kv.Value.Wallets.Select(EncryptAddress).ToList(),
                             ReminderDays = kv.Value.ReminderDays,
-                            SentAlerts = kv.Value.SentAlerts.ToList()
+                            SentAlerts = kv.Value.SentAlerts.ToList(),
+                            LastWeeklyReportUnix = kv.Value.LastWeeklyReport == DateTimeOffset.MinValue
+                                ? 0L
+                                : kv.Value.LastWeeklyReport.ToUnixTimeSeconds()
                         };
                     }
                 });
@@ -198,7 +202,10 @@ UserState ToUserState(PersistedUserState persisted)
     var state = new UserState
     {
         ReminderDays = persisted.ReminderDays <= 0 ? DEFAULT_CUSTOM_REMINDER_DAYS : persisted.ReminderDays,
-        SentAlerts = new HashSet<string>(persisted.SentAlerts ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase)
+        SentAlerts = new HashSet<string>(persisted.SentAlerts ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase),
+        LastWeeklyReport = persisted.LastWeeklyReportUnix > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(persisted.LastWeeklyReportUnix)
+            : DateTimeOffset.MinValue
     };
 
     foreach (var stored in persisted.Wallets ?? Enumerable.Empty<string>())
@@ -424,6 +431,8 @@ byte[] balanceOfSelector = Convert.FromHexString("70a08231");
 byte[] lastTransferTimeSelector = Convert.FromHexString("0d2d8a31");
 byte[] isClaimableSelector = Convert.FromHexString("292fec04");
 byte[] getClaimableAmountSelector = Convert.FromHexString("e12f3a61");
+string TOKENS_CLAIMED_TOPIC = "0x" + new Nethereum.Util.Sha3Keccack().CalculateHash("TokensClaimed(address,address,uint256)");
+const long BLOCKS_PER_WEEK = 302_400L; // ~2s block time on Base
 
 byte[] EncodeAddressCall(byte[] selector, string address)
 {
@@ -514,6 +523,89 @@ async Task<List<WalletStatus>> QueryWallets(IEnumerable<string> addresses)
     }
 
     return results;
+}
+
+// --- Fee Tracking ---
+async Task<List<ClaimFeeEntry>> QueryClaimedFees(List<string> wallets)
+{
+    var currentBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
+    var fromBlock = Math.Max(0L, currentBlock - BLOCKS_PER_WEEK);
+    var results = new List<ClaimFeeEntry>();
+
+    foreach (var wallet in wallets)
+    {
+        var paddedAddr = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
+
+        var filter = new NewFilterInput
+        {
+            Address = new[] { DEAD_CONTRACT },
+            FromBlock = new BlockParameter((ulong)fromBlock),
+            ToBlock = new BlockParameter((ulong)currentBlock),
+            Topics = new object[] { TOKENS_CLAIMED_TOPIC, paddedAddr }
+        };
+
+        FilterLog[] logs;
+        try { logs = await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(filter)); }
+        catch (Exception ex) { Console.WriteLine($"GetLogs error for {wallet}: {ex.Message}"); continue; }
+
+        foreach (var log in logs)
+        {
+            var targetHex = log.Topics.Length > 2 ? log.Topics[2]?.ToString() ?? "0x" : "0x";
+            var target = "0x" + targetHex.Replace("0x", "")[^40..];
+            var dataHex = (log.Data ?? "0x").Replace("0x", "").PadLeft(64, '0');
+            BigInteger amount;
+            try { amount = new BigInteger(Convert.FromHexString(dataHex), isUnsigned: true, isBigEndian: true); }
+            catch { amount = BigInteger.Zero; }
+
+            results.Add(new ClaimFeeEntry
+            {
+                Claimer = wallet,
+                Target = target,
+                Amount = amount,
+                BlockNumber = (long)log.BlockNumber.Value,
+                TxHash = log.TransactionHash ?? ""
+            });
+        }
+    }
+
+    return results;
+}
+
+string BuildWeeklyFeeReport(List<ClaimFeeEntry> entries, List<string> allWallets)
+{
+    var weekStart = DateTimeOffset.UtcNow.AddDays(-7).ToOffset(TimeSpan.FromHours(1));
+    var weekEnd = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(1));
+    var sb = new StringBuilder();
+    sb.AppendLine("<b>Weekly Fee Report</b>");
+    sb.AppendLine($"<i>{weekStart:dd.MM.yyyy} – {weekEnd:dd.MM.yyyy}</i>");
+    sb.AppendLine();
+
+    // Per-wallet totals keyed by address (lowercased)
+    var byWallet = entries
+        .GroupBy(e => e.Claimer.ToLowerInvariant())
+        .ToDictionary(g => g.Key, g => g.Aggregate(BigInteger.Zero, (sum, e) => sum + e.Amount));
+
+    foreach (var wallet in allWallets)
+    {
+        var key = wallet.ToLowerInvariant();
+        var link = $"<a href=\"https://basescan.org/address/{wallet}\">{ShortAddr(wallet)}</a>";
+        sb.AppendLine(link);
+        if (byWallet.TryGetValue(key, out var earned) && earned > BigInteger.Zero)
+            sb.AppendLine($"  DEAD: {FormatDead(earned)}");
+        else
+            sb.AppendLine("  DEAD: 0.00");
+        sb.AppendLine();
+    }
+
+    if (allWallets.Count > 1)
+    {
+        var grandTotal = entries.Aggregate(BigInteger.Zero, (sum, e) => sum + e.Amount);
+        sb.AppendLine("─────────────────");
+        sb.AppendLine("<b>Total</b>");
+        sb.AppendLine($"  DEAD: {FormatDead(grandTotal)}");
+    }
+
+    return sb.ToString().TrimEnd();
 }
 
 // --- Formatting ---
@@ -608,9 +700,11 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
                 "/remove <code>0x...</code> - Remove wallet\n" +
                 "/list - List all saved wallets\n" +
                 "/status - Show status of all wallets\n" +
+                "/weeklyreport - Show fee report for the last 7 days\n" +
                 "/setreminder <code>days</code> - Set custom pre-alert\n" +
                 "/clear - Delete all wallets\n\n" +
-                "Fixed alerts: 14, 7, and 1 day before claimable.");
+                "Fixed alerts: 14, 7, and 1 day before claimable.\n" +
+                "Weekly fee report: auto-sent every Monday.");
             return;
         }
 
@@ -796,6 +890,32 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
             return;
         }
 
+        if (text == "/weeklyreport" || text.StartsWith("/weeklyreport@"))
+        {
+            if (!userData.TryGetValue(chatId, out var reportState))
+            {
+                await SendMsg(chatId, "No wallets saved. Add one with /add <code>0x...</code>.");
+                return;
+            }
+
+            List<string> reportWallets;
+            lock (reportState.SyncRoot)
+            {
+                reportWallets = reportState.Wallets.ToList();
+            }
+
+            if (reportWallets.Count == 0)
+            {
+                await SendMsg(chatId, "No wallets saved. Add one with /add <code>0x...</code>.");
+                return;
+            }
+
+            await SendMsg(chatId, "Fetching on-chain fee data...");
+            var fees = await QueryClaimedFees(reportWallets);
+            await SendMsg(chatId, BuildWeeklyFeeReport(fees, reportWallets));
+            return;
+        }
+
         if (text == "/clear")
         {
             if (userData.TryRemove(chatId, out var removed))
@@ -839,6 +959,7 @@ await botClient.SetMyCommands(new[]
     new Telegram.Bot.Types.BotCommand { Command = "add", Description = "Add a wallet address" },
     new Telegram.Bot.Types.BotCommand { Command = "remove", Description = "Remove a wallet address" },
     new Telegram.Bot.Types.BotCommand { Command = "list", Description = "List all saved wallets" },
+    new Telegram.Bot.Types.BotCommand { Command = "weeklyreport", Description = "Fee report for the last 7 days" },
     new Telegram.Bot.Types.BotCommand { Command = "setreminder", Description = "Set custom pre-alert in days" },
     new Telegram.Bot.Types.BotCommand { Command = "clear", Description = "Delete all wallet addresses" },
     new Telegram.Bot.Types.BotCommand { Command = "help", Description = "Show help" },
@@ -934,6 +1055,32 @@ async Task RunAlertLoop(CancellationToken token)
 
                 if (shouldPersist)
                     SaveUserData();
+
+                // Monday weekly fee report
+                var nowUtc = DateTimeOffset.UtcNow;
+                if (nowUtc.DayOfWeek == DayOfWeek.Monday)
+                {
+                    bool shouldSendWeekly;
+                    lock (state.SyncRoot)
+                    {
+                        shouldSendWeekly = (nowUtc - state.LastWeeklyReport).TotalDays >= 6;
+                    }
+
+                    if (shouldSendWeekly && wallets.Count > 0)
+                    {
+                        try
+                        {
+                            var fees = await QueryClaimedFees(wallets);
+                            await SendMsg(chatId, BuildWeeklyFeeReport(fees, wallets));
+                            lock (state.SyncRoot) { state.LastWeeklyReport = nowUtc; }
+                            SaveUserData();
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"Weekly report error for {chatId}: {ex.Message}");
+                        }
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -1001,6 +1148,7 @@ class UserState
     public HashSet<string> Wallets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int ReminderDays { get; set; } = 3;
     public HashSet<string> SentAlerts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public DateTimeOffset LastWeeklyReport { get; set; } = DateTimeOffset.MinValue;
     public object SyncRoot { get; } = new();
 }
 
@@ -1010,6 +1158,16 @@ class PersistedUserState
     public List<string> Wallets { get; set; } = new();
     public int ReminderDays { get; set; } = 3;
     public List<string> SentAlerts { get; set; } = new();
+    public long LastWeeklyReportUnix { get; set; } = 0;
+}
+
+class ClaimFeeEntry
+{
+    public string Claimer { get; set; } = "";
+    public string Target { get; set; } = "";
+    public BigInteger Amount { get; set; }
+    public long BlockNumber { get; set; }
+    public string TxHash { get; set; } = "";
 }
 
 class PersistedUserRecord
