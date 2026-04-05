@@ -1,0 +1,20 @@
+# Build output
+bin/
+obj/
+
+# Environment variables (never commit!)
+.env
+*.env
+
+# User data
+userdata.json
+
+# IDE
+.vs/
+*.user
+.idea/
+*.suo
+
+# OS
+Thumbs.db
+.DS_Store
