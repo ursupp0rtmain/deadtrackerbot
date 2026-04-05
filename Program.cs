@@ -997,8 +997,18 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
                         using var doc = JsonDocument.Parse(raw);
                         var status = doc.RootElement.GetProperty("status").GetString();
                         var message = doc.RootElement.GetProperty("message").GetString();
-                        var count = status == "1" ? doc.RootElement.GetProperty("result").GetArrayLength() : 0;
-                        sb2.AppendLine($"  {token.Symbol}: status={status} msg={message} results={count}");
+                        if (status == "1")
+                        {
+                            var count = doc.RootElement.GetProperty("result").GetArrayLength();
+                            sb2.AppendLine($"  {token.Symbol}: OK, {count} result(s)");
+                        }
+                        else
+                        {
+                            var detail = doc.RootElement.GetProperty("result").ValueKind == JsonValueKind.String
+                                ? doc.RootElement.GetProperty("result").GetString()
+                                : message;
+                            sb2.AppendLine($"  {token.Symbol}: NOTOK – {detail}");
+                        }
                     }
                     catch (Exception ex)
                     {
