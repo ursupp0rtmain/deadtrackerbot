@@ -431,8 +431,19 @@ byte[] balanceOfSelector = Convert.FromHexString("70a08231");
 byte[] lastTransferTimeSelector = Convert.FromHexString("0d2d8a31");
 byte[] isClaimableSelector = Convert.FromHexString("292fec04");
 byte[] getClaimableAmountSelector = Convert.FromHexString("e12f3a61");
-string TOKENS_CLAIMED_TOPIC = "0x" + new Nethereum.Util.Sha3Keccack().CalculateHash("TokensClaimed(address,address,uint256)");
 const long BLOCKS_PER_WEEK = 302_400L; // ~2s block time on Base
+const string UNDEAD_CONTRACT = "0xc338d75f175ea57777ddc3b933bbfa0c1344ad24";
+// Standard ERC-20 Transfer event topic (keccak256 of Transfer(address,address,uint256))
+const string ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+var REWARD_TOKENS = new[]
+{
+    new RewardToken("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC",  6),
+    new RewardToken("0x4200000000000000000000000000000000000006", "WETH",  18),
+    new RewardToken("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", "cbBTC", 8),
+};
+
+string dividendTrackerAddress = "";
 
 byte[] EncodeAddressCall(byte[] selector, string address)
 {
@@ -526,52 +537,64 @@ async Task<List<WalletStatus>> QueryWallets(IEnumerable<string> addresses)
 }
 
 // --- Fee Tracking ---
-async Task<List<ClaimFeeEntry>> QueryClaimedFees(List<string> wallets)
+// Returns: wallet (lowercase) -> symbol -> total amount in token's native decimals
+async Task<Dictionary<string, Dictionary<string, BigInteger>>> QueryClaimedFees(List<string> wallets)
 {
+    var result = new Dictionary<string, Dictionary<string, BigInteger>>(StringComparer.OrdinalIgnoreCase);
+    foreach (var w in wallets)
+        result[w.ToLowerInvariant()] = new Dictionary<string, BigInteger>(StringComparer.OrdinalIgnoreCase);
+
+    if (string.IsNullOrEmpty(dividendTrackerAddress))
+        return result;
+
     var currentBlock = (long)(await web3.Eth.Blocks.GetBlockNumber.SendRequestAsync()).Value;
     var fromBlock = Math.Max(0L, currentBlock - BLOCKS_PER_WEEK);
-    var results = new List<ClaimFeeEntry>();
+    var paddedTracker = "0x000000000000000000000000" + dividendTrackerAddress.Replace("0x", "");
 
     foreach (var wallet in wallets)
     {
-        var paddedAddr = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
+        var key = wallet.ToLowerInvariant();
+        var paddedWallet = "0x000000000000000000000000" + wallet.Replace("0x", "").ToLowerInvariant();
 
-        var filter = new NewFilterInput
+        foreach (var token in REWARD_TOKENS)
         {
-            Address = new[] { DEAD_CONTRACT },
-            FromBlock = new BlockParameter((ulong)fromBlock),
-            ToBlock = new BlockParameter((ulong)currentBlock),
-            Topics = new object[] { TOKENS_CLAIMED_TOPIC, paddedAddr }
-        };
-
-        FilterLog[] logs;
-        try { logs = await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(filter)); }
-        catch (Exception ex) { Console.WriteLine($"GetLogs error for {wallet}: {ex.Message}"); continue; }
-
-        foreach (var log in logs)
-        {
-            var targetHex = log.Topics.Length > 2 ? log.Topics[2]?.ToString() ?? "0x" : "0x";
-            var target = "0x" + targetHex.Replace("0x", "")[^40..];
-            var dataHex = (log.Data ?? "0x").Replace("0x", "").PadLeft(64, '0');
-            BigInteger amount;
-            try { amount = new BigInteger(Convert.FromHexString(dataHex), isUnsigned: true, isBigEndian: true); }
-            catch { amount = BigInteger.Zero; }
-
-            results.Add(new ClaimFeeEntry
+            var filter = new NewFilterInput
             {
-                Claimer = wallet,
-                Target = target,
-                Amount = amount,
-                BlockNumber = (long)log.BlockNumber.Value,
-                TxHash = log.TransactionHash ?? ""
-            });
+                Address = new[] { token.Address },
+                FromBlock = new BlockParameter((ulong)fromBlock),
+                ToBlock = new BlockParameter((ulong)currentBlock),
+                Topics = new object[] { ERC20_TRANSFER_TOPIC, paddedTracker, paddedWallet }
+            };
+
+            FilterLog[] logs;
+            try { logs = await RetryAsync(() => web3.Eth.Filters.GetLogs.SendRequestAsync(filter)); }
+            catch (Exception ex) { Console.WriteLine($"GetLogs error ({token.Symbol}) for {wallet}: {ex.Message}"); continue; }
+
+            var total = BigInteger.Zero;
+            foreach (var log in logs)
+            {
+                var dataHex = (log.Data ?? "0x").Replace("0x", "").PadLeft(64, '0');
+                try { total += new BigInteger(Convert.FromHexString(dataHex), isUnsigned: true, isBigEndian: true); }
+                catch { }
+            }
+
+            if (total > BigInteger.Zero)
+                result[key][token.Symbol] = total;
         }
     }
 
-    return results;
+    return result;
 }
 
-string BuildWeeklyFeeReport(List<ClaimFeeEntry> entries, List<string> allWallets)
+string FormatTokenAmount(BigInteger amount, int decimals) =>
+    decimals switch
+    {
+        6  => $"{(double)amount / 1e6:F2}",
+        8  => $"{(double)amount / 1e8:F6}",
+        _  => $"{(double)amount / 1e18:F6}"
+    };
+
+string BuildWeeklyFeeReport(Dictionary<string, Dictionary<string, BigInteger>> fees, List<string> allWallets)
 {
     var weekStart = DateTimeOffset.UtcNow.AddDays(-7).ToOffset(TimeSpan.FromHours(1));
     var weekEnd = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(1));
@@ -580,29 +603,55 @@ string BuildWeeklyFeeReport(List<ClaimFeeEntry> entries, List<string> allWallets
     sb.AppendLine($"<i>{weekStart:dd.MM.yyyy} – {weekEnd:dd.MM.yyyy}</i>");
     sb.AppendLine();
 
-    // Per-wallet totals keyed by address (lowercased)
-    var byWallet = entries
-        .GroupBy(e => e.Claimer.ToLowerInvariant())
-        .ToDictionary(g => g.Key, g => g.Aggregate(BigInteger.Zero, (sum, e) => sum + e.Amount));
+    if (string.IsNullOrEmpty(dividendTrackerAddress))
+    {
+        sb.AppendLine("Dividend tracker address unavailable.");
+        return sb.ToString().TrimEnd();
+    }
+
+    var tokenDecimals = REWARD_TOKENS.ToDictionary(t => t.Symbol, t => t.Decimals, StringComparer.OrdinalIgnoreCase);
 
     foreach (var wallet in allWallets)
     {
         var key = wallet.ToLowerInvariant();
         var link = $"<a href=\"https://basescan.org/address/{wallet}\">{ShortAddr(wallet)}</a>";
         sb.AppendLine(link);
-        if (byWallet.TryGetValue(key, out var earned) && earned > BigInteger.Zero)
-            sb.AppendLine($"  DEAD: {FormatDead(earned)}");
+
+        fees.TryGetValue(key, out var walletFees);
+        var hasAny = walletFees != null && walletFees.Count > 0;
+
+        if (!hasAny)
+        {
+            sb.AppendLine("  No fees received");
+        }
         else
-            sb.AppendLine("  DEAD: 0.00");
+        {
+            foreach (var token in REWARD_TOKENS)
+            {
+                if (walletFees!.TryGetValue(token.Symbol, out var amt) && amt > BigInteger.Zero)
+                    sb.AppendLine($"  {token.Symbol}: {FormatTokenAmount(amt, token.Decimals)}");
+            }
+        }
         sb.AppendLine();
     }
 
     if (allWallets.Count > 1)
     {
-        var grandTotal = entries.Aggregate(BigInteger.Zero, (sum, e) => sum + e.Amount);
-        sb.AppendLine("─────────────────");
-        sb.AppendLine("<b>Total</b>");
-        sb.AppendLine($"  DEAD: {FormatDead(grandTotal)}");
+        var totals = new Dictionary<string, BigInteger>(StringComparer.OrdinalIgnoreCase);
+        foreach (var wf in fees.Values)
+            foreach (var (sym, amt) in wf)
+                totals[sym] = totals.GetValueOrDefault(sym) + amt;
+
+        if (totals.Count > 0)
+        {
+            sb.AppendLine("─────────────────");
+            sb.AppendLine("<b>Total</b>");
+            foreach (var token in REWARD_TOKENS)
+            {
+                if (totals.TryGetValue(token.Symbol, out var total) && total > BigInteger.Zero)
+                    sb.AppendLine($"  {token.Symbol}: {FormatTokenAmount(total, token.Decimals)}");
+            }
+        }
     }
 
     return sb.ToString().TrimEnd();
@@ -943,6 +992,19 @@ async Task HandleUpdate(Telegram.Bot.Types.Update update)
     }
 }
 
+// --- Read Dividend Tracker Address ---
+try
+{
+    var dtAbi = @"[{""inputs"":[],""name"":""dividendTracker"",""outputs"":[{""internalType"":""address"",""name"":"""",""type"":""address""}],""stateMutability"":""view"",""type"":""function""}]";
+    var undeadCt = web3.Eth.GetContract(dtAbi, UNDEAD_CONTRACT);
+    dividendTrackerAddress = (await undeadCt.GetFunction("dividendTracker").CallAsync<string>()).ToLowerInvariant();
+    Console.WriteLine($"Dividend Tracker: {dividendTrackerAddress}");
+}
+catch (Exception ex)
+{
+    Console.WriteLine($"Could not read dividend tracker address: {ex.Message}");
+}
+
 // --- Start ---
 Console.WriteLine("DEAD Inactive Tracker Bot starting...");
 Console.WriteLine($"Contract: {DEAD_CONTRACT}");
@@ -1161,14 +1223,7 @@ class PersistedUserState
     public long LastWeeklyReportUnix { get; set; } = 0;
 }
 
-class ClaimFeeEntry
-{
-    public string Claimer { get; set; } = "";
-    public string Target { get; set; } = "";
-    public BigInteger Amount { get; set; }
-    public long BlockNumber { get; set; }
-    public string TxHash { get; set; } = "";
-}
+record RewardToken(string Address, string Symbol, int Decimals);
 
 class PersistedUserRecord
 {
